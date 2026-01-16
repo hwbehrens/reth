@@ -92,4 +92,17 @@ pub enum NippyJarError {
     /// A specified file is missing.
     #[error("Missing file: {}", .0.display())]
     MissingFile(PathBuf),
+
+    /// An offset value is invalid (not monotonically increasing or exceeds data file bounds).
+    #[error("offset at index {index} is invalid: value {offset} (previous: {previous_offset}, data_len: {data_len})")]
+    OffsetInvalid {
+        /// Offset index.
+        index: usize,
+        /// Offset value.
+        offset: u64,
+        /// Previous offset value.
+        previous_offset: u64,
+        /// Data file length.
+        data_len: u64,
+    },
 }

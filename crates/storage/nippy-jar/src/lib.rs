@@ -380,9 +380,11 @@ impl DataReader {
         let offsets_file_size = self.offset_file.metadata()?.len() as usize;
 
         if offsets_file_size > 1 {
-            let from = offsets_file_size - self.offset_size as usize * (index + 1);
-
-            self.offset_at(from)
+            let required = self.offset_size as usize * (index + 1);
+            if required > offsets_file_size {
+                return Err(NippyJarError::OffsetOutOfBounds { index })
+            }
+            self.offset_at(offsets_file_size - required)
         } else {
             Ok(0)
         }
@@ -1081,5 +1083,383 @@ mod tests {
 
         // runs the consistency check.
         let _ = NippyJarWriter::new(nippy).unwrap();
+    }
+
+    /// Tests that offset validation detects values exceeding data file bounds.
+    #[test]
+    fn test_offset_validation_detects_out_of_bounds() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(42));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 2);
+
+        let data_len = File::open(nippy.data_path()).unwrap().metadata().unwrap().len();
+
+        // Corrupt offset at index 1 to exceed data file length
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 8)).unwrap();
+            let invalid_offset: u64 = data_len + 1000;
+            offsets_file.write_all(&invalid_offset.to_le_bytes()).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // Consistency checker should heal by truncating to 0 rows (corruption in row 0)
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 0);
+    }
+
+    /// Tests that offset validation detects non-monotonic sequences.
+    #[test]
+    fn test_offset_validation_detects_non_monotonic() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(43));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 2);
+
+        // Corrupt offset at index 2 to be smaller than offset at index 1
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 8)).unwrap();
+            let mut buf = [0u8; 8];
+            std::io::Read::read_exact(&mut offsets_file, &mut buf).unwrap();
+            let second_offset = u64::from_le_bytes(buf);
+
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 16)).unwrap();
+            let invalid_offset: u64 = second_offset.saturating_sub(10);
+            offsets_file.write_all(&invalid_offset.to_le_bytes()).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // Corruption at index 2 (row 1), so we keep row 0
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 1);
+    }
+
+    /// Tests that check_consistency returns error instead of healing.
+    #[test]
+    fn test_offset_validation_check_only_returns_error() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(44));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let data_len = File::open(nippy.data_path()).unwrap().metadata().unwrap().len();
+
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 8)).unwrap();
+            let invalid_offset: u64 = data_len + 1000;
+            offsets_file.write_all(&invalid_offset.to_le_bytes()).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        let mut checker = NippyJarChecker::new(nippy);
+        let result = checker.check_consistency();
+        assert!(matches!(result, Err(NippyJarError::OffsetInvalid { .. })));
+    }
+
+    /// Tests that garbage bytes (simulating torn write) are detected and healed.
+    #[test]
+    fn test_offset_validation_garbage_bytes() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(45));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 2);
+
+        // Corrupt offset at index 3 (last offset of row 1) with garbage bytes
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 24)).unwrap(); // offset[3]
+            offsets_file.write_all(&[0xFF; 8]).unwrap(); // garbage: 0xFFFFFFFFFFFFFFFF
+            offsets_file.sync_all().unwrap();
+        }
+
+        // Corruption at index 3 (row 1), so we keep row 0
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 1);
+    }
+
+    /// Tests that corruption at the first offset truncates to 0 rows.
+    #[test]
+    fn test_offset_validation_first_offset_corrupted() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(46));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 2);
+
+        // Corrupt offset at index 0 with garbage
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            offsets_file.seek(std::io::SeekFrom::Start(1)).unwrap();
+            offsets_file.write_all(&[0xFF; 8]).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // First offset corrupted means no valid rows
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 0);
+    }
+
+    /// Tests a scenario requiring two healing passes:
+    /// 1. First pass: detect corrupted intermediate offset, truncate offsets to valid rows
+    /// 2. Second pass: data file is now larger than last valid offset, truncate data
+    #[test]
+    fn test_multi_pass_healing() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(47));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 2);
+
+        let original_data_len = File::open(nippy.data_path()).unwrap().metadata().unwrap().len();
+
+        // Corrupt offset at index 3 (second offset of row 1) - keep offsets 0,1,2 valid
+        // so that after truncating to row 0, the remaining offsets are clean.
+        // Layout: [offset_size_byte][off0][off1][off2][off3][off4]
+        //         Row 0: off0, off1 | Row 1: off2, off3 | Final: off4
+        // Corrupting off3 means row 1 is invalid, we keep row 0 (off0, off1, off2)
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            // offset[3] is at byte 1 + 24 = 25
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 24)).unwrap();
+            offsets_file.write_all(&[0xFF; 8]).unwrap(); // garbage: 0xFFFFFFFFFFFFFFFF
+            offsets_file.sync_all().unwrap();
+        }
+
+        // Healing requires two passes:
+        // Pass 1: Detects invalid offset[3], truncates offsets to row 0 (keeping off0,off1,off2),
+        //         continues
+        // Pass 2: Last offset (off2, end of row 0) < original data_file_len, truncates data
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 1);
+
+        // Verify data was also truncated (second healing pass)
+        let final_data_len =
+            File::open(writer.data_path()).unwrap().metadata().unwrap().len();
+        assert!(
+            final_data_len < original_data_len,
+            "Data file should have been truncated: {final_data_len} < {original_data_len}"
+        );
+    }
+
+    /// Tests healing with a single row - ensures boundary case where valid_rows=0 after
+    /// corruption leaves an empty but valid jar.
+    #[test]
+    fn test_single_row_corruption_heals_to_empty() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(48));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        // Create jar with just 1 row
+        {
+            let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+            let mut writer = NippyJarWriter::new(nippy).unwrap();
+            writer.append_column(Some(Ok(&col1[0]))).unwrap();
+            writer.append_column(Some(Ok(&col2[0]))).unwrap();
+            writer.commit().unwrap();
+        }
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 1);
+
+        // Corrupt offset[1] (second offset of the only row)
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 8)).unwrap();
+            offsets_file.write_all(&[0xFF; 8]).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // Corruption at offset[1] means row 0 is invalid, should heal to 0 rows
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 0);
+    }
+
+    /// Tests that a jar with single row and corruption in last offset heals correctly.
+    #[test]
+    fn test_single_row_last_offset_corrupted() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(49));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        // Create jar with 1 row
+        {
+            let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+            let mut writer = NippyJarWriter::new(nippy).unwrap();
+            writer.append_column(Some(Ok(&col1[0]))).unwrap();
+            writer.append_column(Some(Ok(&col2[0]))).unwrap();
+            writer.commit().unwrap();
+        }
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 1);
+
+        // Corrupt the final offset (offset[2]) - this is the "data file length" marker
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            // offset[2] at byte 1 + 16 = 17
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 16)).unwrap();
+            offsets_file.write_all(&[0xFF; 8]).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // Last offset is corrupted (> data_file_len), should trigger pruning path
+        // which iterates backwards to find valid offset. After truncating the corrupted
+        // offset[2], we only have offset[0] and offset[1], which is not enough for a
+        // complete row (need columns + 1 = 3 offsets per row). So we end up with 0 rows.
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 0);
+    }
+
+    /// Tests that check_consistency (read-only mode) does NOT modify files when it detects
+    /// corruption - it should only return an error.
+    #[test]
+    fn test_check_consistency_does_not_heal() {
+        use std::io::{Seek, Write};
+
+        let (col1, col2) = test_data(Some(50));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let original_offsets_len =
+            File::open(nippy.offsets_path()).unwrap().metadata().unwrap().len();
+
+        // Corrupt an offset
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 16)).unwrap();
+            offsets_file.write_all(&[0xFF; 8]).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // check_consistency should return error, not heal
+        let mut checker = NippyJarChecker::new(nippy);
+        let result = checker.check_consistency();
+        assert!(result.is_err());
+
+        // Verify files were NOT modified
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let final_offsets_len =
+            File::open(nippy.offsets_path()).unwrap().metadata().unwrap().len();
+        assert_eq!(
+            original_offsets_len, final_offsets_len,
+            "check_consistency should not modify files"
+        );
+    }
+
+    /// Tests that the offset length calculation after torn write healing is correct.
+    /// Uses 4 columns and 4 rows to ensure valid_rows * offsets_per_row != valid_rows + offsets_per_row
+    /// (catches mutation from * to +)
+    #[test]
+    fn test_torn_write_healing_offset_length_calculation() {
+        use std::io::{Seek, Write};
+
+        let num_columns = 4;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        // Create jar with 4 rows of 4 columns each
+        let mut rng = SmallRng::seed_from_u64(51);
+        let col_data: Vec<Vec<Vec<u8>>> = (0..4)
+            .map(|_| {
+                (0..4)
+                    .map(|_| {
+                        let mut v = vec![0u8; 32];
+                        rng.fill_bytes(&mut v);
+                        v
+                    })
+                    .collect()
+            })
+            .collect();
+
+        {
+            let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+            let mut writer = NippyJarWriter::new(nippy).unwrap();
+            for row in 0..4 {
+                for col in 0..4 {
+                    writer.append_column(Some(Ok(&col_data[col][row]))).unwrap();
+                }
+            }
+            writer.commit().unwrap();
+        }
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        assert_eq!(nippy.rows, 4);
+
+        // Corrupt offset in row 3 to trigger torn write detection, keeping final offset valid
+        // Layout with 4 cols: off0-3 (row0), off4-7 (row1), off8-11 (row2), off12-15 (row3), off16 (final)
+        // Corrupt offset[15] (last offset of row 3) to keep off16 valid
+        {
+            let mut offsets_file =
+                OpenOptions::new().read(true).write(true).open(nippy.offsets_path()).unwrap();
+            // offset[15] at byte 1 + 15*8 = 121
+            offsets_file.seek(std::io::SeekFrom::Start(1 + 15 * 8)).unwrap();
+            offsets_file.write_all(&[0xFF; 8]).unwrap();
+            offsets_file.sync_all().unwrap();
+        }
+
+        // valid_rows = 15 / 4 = 3
+        let writer = NippyJarWriter::new(nippy).unwrap();
+        assert_eq!(writer.rows(), 3);
+
+        // Verify offset file has correct length:
+        // 1 + (valid_rows * cols + 1) * 8 = 1 + (3 * 4 + 1) * 8 = 1 + 104 = 105
+        // If mutated to +: 1 + (3 + 4 + 1) * 8 = 1 + 64 = 65 (WRONG!)
+        let expected_len: u64 = 1 + (3 * 4 + 1) * 8;
+        let actual_len = File::open(writer.offsets_path()).unwrap().metadata().unwrap().len();
+        assert_eq!(
+            actual_len, expected_len,
+            "Offset file should be exactly {expected_len} bytes for 3 rows with 4 cols"
+        );
     }
 }

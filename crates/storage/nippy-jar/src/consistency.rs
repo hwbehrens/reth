@@ -1,10 +1,11 @@
-use crate::{writer::OFFSET_SIZE_BYTES, NippyJar, NippyJarError, NippyJarHeader};
+use crate::{writer::OFFSET_SIZE_BYTES, DataReader, NippyJar, NippyJarError, NippyJarHeader};
 use std::{
     cmp::Ordering,
     fs::{File, OpenOptions},
-    io::{BufWriter, Seek, SeekFrom},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
 };
+use tracing::warn;
 
 /// Performs consistency checks or heals on the [`NippyJar`] file
 /// * Is the offsets file size expected?
@@ -60,7 +61,7 @@ impl<H: NippyJarHeader> NippyJarChecker<H> {
         }
 
         let expected_offsets_file_size: u64 = (1 + // first byte is the size of one offset
-                OFFSET_SIZE_BYTES as usize* self.jar.rows * self.jar.columns + // `offset size * num rows * num columns`
+                OFFSET_SIZE_BYTES as usize * self.jar.rows * self.jar.columns + // `offset size * num rows * num columns`
                 OFFSET_SIZE_BYTES as usize) as u64; // expected size of the data file
         let actual_offsets_file_size = self.offsets_file().get_ref().metadata()?.len();
 
@@ -120,7 +121,12 @@ impl<H: NippyJarHeader> NippyJarChecker<H> {
                 // Happened during a pruning job, so we need to reverse iterate offsets until we
                 // find the matching one.
                 for index in 0..reader.offsets_count()? {
-                    let offset = reader.reverse_offset(index + 1)?;
+                    let offset = match reader.reverse_offset(index + 1) {
+                        Ok(o) => o,
+                        // We've iterated past all available offsets without finding a valid one.
+                        Err(NippyJarError::OffsetOutOfBounds { .. }) => break,
+                        Err(e) => return Err(e),
+                    };
                     // It would only be equal if the previous row was fully pruned.
                     if offset <= data_file_len {
                         let new_len = self
@@ -133,22 +139,87 @@ impl<H: NippyJarHeader> NippyJarChecker<H> {
                         // Windows has locked the file with the mmap handle, so we need to drop it
                         drop(reader);
 
-                        self.offsets_file().get_mut().set_len(new_len)?;
+                        // Flush and sync to ensure the new mmap sees the truncated file
+                        self.offsets_file().flush()?;
+                        let offsets_file = self.offsets_file().get_mut();
+                        offsets_file.set_len(new_len)?;
+                        offsets_file.sync_all()?;
 
                         // Since we decrease the offset list, we need to check the consistency of
                         // `self.jar.rows` again
-                        self.handle_consistency(ConsistencyFailStrategy::Heal)?;
-                        break
+                        return self.handle_consistency(ConsistencyFailStrategy::Heal);
                     }
                 }
             }
-            Ordering::Equal => {}
+            Ordering::Equal => {
+                // Detect torn writes where offset values may be corrupted even if file sizes
+                // appear consistent.
+                if let Some((index, offset, prev_offset)) =
+                    Self::find_invalid_offset(&reader, data_file_len)?
+                {
+                    if mode.should_err() {
+                        return Err(NippyJarError::OffsetInvalid {
+                            index,
+                            offset,
+                            previous_offset: prev_offset,
+                            data_len: data_file_len,
+                        })
+                    }
+
+                    let offsets_per_row = self.jar.columns;
+                    let valid_rows = index / offsets_per_row;
+
+                    warn!(
+                        target: "nippy-jar",
+                        ?index,
+                        ?offset,
+                        ?prev_offset,
+                        ?data_file_len,
+                        ?valid_rows,
+                        "Detected invalid offset, truncating to last valid row"
+                    );
+
+                    // 1 byte (offset size) + (valid_rows * columns + 1) * OFFSET_SIZE_BYTES
+                    let new_offsets_len =
+                        1 + ((valid_rows * offsets_per_row + 1) * OFFSET_SIZE_BYTES as usize) as u64;
+
+                    drop(reader);
+
+                    // Flush and sync to ensure the new mmap sees the truncated file
+                    self.offsets_file().flush()?;
+                    let offsets_file = self.offsets_file().get_mut();
+                    offsets_file.set_len(new_offsets_len)?;
+                    offsets_file.sync_all()?;
+
+                    self.jar.rows = valid_rows;
+                    self.jar.freeze_config()?;
+
+                    return self.handle_consistency(mode);
+                }
+            }
         }
 
         self.offsets_file().seek(SeekFrom::End(0))?;
         self.data_file().seek(SeekFrom::End(0))?;
 
         Ok(())
+    }
+
+    /// Returns the first offset that exceeds data file bounds or violates monotonicity.
+    fn find_invalid_offset(
+        reader: &DataReader,
+        data_file_len: u64,
+    ) -> Result<Option<(usize, u64, u64)>, NippyJarError> {
+        let mut prev_offset = 0u64;
+        for i in 0..reader.offsets_count()? {
+            let offset = reader.offset(i)?;
+            if offset > data_file_len || offset < prev_offset {
+                return Ok(Some((i, offset, prev_offset)))
+            }
+            prev_offset = offset;
+        }
+
+        Ok(None)
     }
 
     /// Loads data and offsets files.
